@@ -64,8 +64,84 @@ const loadEmployees = async (): Promise<Employee[] | null> => {
 
 const SHIFT_SETTINGS_KEY = 'salary-system-shift-settings';
 const ATTENDANCE_STORAGE_KEY = 'salary-system-monthly-records';
+const VIEW_STATE_STORAGE_KEY = 'salary-system-view-state';
 const STANDARD_WORK_HOURS = 8;
 const EMPLOYEES_PER_PAGE = 25;
+
+const getCurrentMonth = () => {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const calculateLateMinutesForShift = (inTime24: string, shiftStartTime: string, gracePeriodMinutes: number) => {
+  if (!inTime24 || inTime24 === '--:--') return 0;
+  const [inH, inM] = inTime24.split(':').map(Number);
+  const inTotalMins = inH * 60 + inM;
+  const [startH, startM] = shiftStartTime.split(':').map(Number);
+  const expectedMins = startH * 60 + startM;
+
+  return inTotalMins > expectedMins + gracePeriodMinutes
+    ? inTotalMins - expectedMins - gracePeriodMinutes
+    : 0;
+};
+
+const calculateWorkedHoursForShift = (inTime: string, outTime: string, shiftStartTime: string, shiftEndTime: string) => {
+  if (!hasCompletePunches({ inTime, outTime })) return 0;
+
+  const [inHour, inMinute] = inTime.split(':').map(Number);
+  const [outHour, outMinute] = outTime.split(':').map(Number);
+  const [startHour, startMinute] = shiftStartTime.split(':').map(Number);
+  const [endHour, endMinute] = shiftEndTime.split(':').map(Number);
+  const inMinutes = inHour * 60 + inMinute;
+  const outMinutes = outHour * 60 + outMinute;
+  const startMinutes = startHour * 60 + startMinute;
+  let elapsedMinutes = outMinutes - inMinutes;
+  let scheduledMinutes = endHour * 60 + endMinute - startMinutes;
+
+  if (elapsedMinutes < 0) elapsedMinutes += 24 * 60;
+  if (scheduledMinutes <= 0) scheduledMinutes += 24 * 60;
+
+  const unpaidBreakMinutes = Math.max(0, scheduledMinutes - STANDARD_WORK_HOURS * 60);
+  return Math.max(0, Number(((elapsedMinutes - unpaidBreakMinutes) / 60).toFixed(2)));
+};
+
+const calculatePayrollWorkedHoursForShift = (inTime: string, outTime: string, shiftStartTime: string, shiftEndTime: string) => {
+  if (!hasCompletePunches({ inTime, outTime })) return 0;
+
+  const toMinutes = (time: string) => {
+    const [hours, minutes] = time.split(':').map(Number);
+    return hours * 60 + minutes;
+  };
+  const shiftStart = toMinutes(shiftStartTime);
+  let shiftEnd = toMinutes(shiftEndTime);
+  const isOvernightShift = shiftEnd <= shiftStart;
+  if (isOvernightShift) shiftEnd += 24 * 60;
+
+  let punchIn = toMinutes(inTime);
+  let punchOut = toMinutes(outTime);
+  if (isOvernightShift) {
+    if (punchIn < shiftStart) {
+      punchIn = punchIn <= shiftEnd - 24 * 60 ? punchIn + 24 * 60 : shiftStart;
+    }
+    if (punchOut < shiftStart) {
+      punchOut = punchOut <= shiftEnd - 24 * 60 ? punchOut + 24 * 60 : shiftEnd;
+    }
+  } else {
+    punchIn = Math.max(punchIn, shiftStart);
+    punchOut = Math.min(punchOut, shiftEnd);
+  }
+
+  const boundedIn = Math.max(punchIn, shiftStart);
+  const boundedOut = Math.min(punchOut, shiftEnd);
+  if (boundedOut <= boundedIn) return 0;
+
+  const toTime = (minutes: number) => {
+    const normalized = minutes % (24 * 60);
+    return `${String(Math.floor(normalized / 60)).padStart(2, '0')}:${String(normalized % 60).padStart(2, '0')}`;
+  };
+
+  return calculateWorkedHoursForShift(toTime(boundedIn), toTime(boundedOut), shiftStartTime, shiftEndTime);
+};
 
 export default function SalarySystem() {
   const [mounted, setMounted] = useState(false);
@@ -73,8 +149,9 @@ export default function SalarySystem() {
   const [payrollPaymentFilter, setPayrollPaymentFilter] = useState<'all' | 'unpaid' | 'paid'>('unpaid');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   
-  const [selectedMonth, setSelectedMonth] = useState<string>('2026-09');
+  const [selectedMonth, setSelectedMonth] = useState<string>(getCurrentMonth);
   const [searchTerm, setSearchTerm] = useState<string>('');
+  const [selectedDepartment, setSelectedDepartment] = useState<string>('all');
 
   const [shiftStartTime, setShiftStartTime] = useState<string>('08:00');
   const [shiftEndTime, setShiftEndTime] = useState<string>('17:00');
@@ -113,8 +190,36 @@ export default function SalarySystem() {
   });
 
   useEffect(() => {
+    try {
+      const savedView = window.sessionStorage.getItem(VIEW_STATE_STORAGE_KEY);
+      if (savedView) {
+        const parsedView: unknown = JSON.parse(savedView);
+        if (parsedView && typeof parsedView === 'object' && !Array.isArray(parsedView)) {
+          const view = parsedView as { activeTab?: unknown; selectedMonth?: unknown };
+          if (typeof view.selectedMonth === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(view.selectedMonth)) {
+            setSelectedMonth(view.selectedMonth);
+          }
+          if (view.activeTab === 'employees' || view.activeTab === 'attendance' || view.activeTab === 'payroll') {
+            setActiveTab(view.activeTab);
+          }
+        }
+      }
+    } catch (error) {
+      console.error('Unable to restore the previous page view:', error);
+    }
+
     setMounted(true);
   }, []);
+
+  useEffect(() => {
+    if (!mounted) return;
+
+    try {
+      window.sessionStorage.setItem(VIEW_STATE_STORAGE_KEY, JSON.stringify({ activeTab, selectedMonth }));
+    } catch (error) {
+      console.error('Unable to save the current page view:', error);
+    }
+  }, [activeTab, mounted, selectedMonth]);
 
   const fetchEmployees = async () => {
     setLoading(true);
@@ -337,38 +442,127 @@ export default function SalarySystem() {
   };
 
   const calculateLateMinutes = (inTime24: string) => {
-    if (!inTime24 || inTime24 === '--:--') return 0;
-    const [inH, inM] = inTime24.split(':').map(Number);
-    const inTotalMins = inH * 60 + inM;
-
-    const [startH, startM] = shiftStartTime.split(':').map(Number);
-    const expectedMins = startH * 60 + startM;
-
-    if (inTotalMins > expectedMins + gracePeriodMinutes) {
-      return inTotalMins - expectedMins - gracePeriodMinutes;
-    }
-    return 0;
+    return calculateLateMinutesForShift(inTime24, shiftStartTime, gracePeriodMinutes);
   };
 
   const calculateWorkedHours = (inTime: string, outTime: string) => {
-    if (!hasCompletePunches({ inTime, outTime })) return 0;
-
-    const [inHour, inMinute] = inTime.split(':').map(Number);
-    const [outHour, outMinute] = outTime.split(':').map(Number);
-    const [startHour, startMinute] = shiftStartTime.split(':').map(Number);
-    const [endHour, endMinute] = shiftEndTime.split(':').map(Number);
-    const inMinutes = inHour * 60 + inMinute;
-    const outMinutes = outHour * 60 + outMinute;
-    const startMinutes = startHour * 60 + startMinute;
-    let elapsedMinutes = outMinutes - inMinutes;
-    let scheduledMinutes = endHour * 60 + endMinute - startMinutes;
-
-    if (elapsedMinutes < 0) elapsedMinutes += 24 * 60;
-    if (scheduledMinutes <= 0) scheduledMinutes += 24 * 60;
-
-    const unpaidBreakMinutes = Math.max(0, scheduledMinutes - STANDARD_WORK_HOURS * 60);
-    return Math.max(0, Number(((elapsedMinutes - unpaidBreakMinutes) / 60).toFixed(2)));
+    return calculateWorkedHoursForShift(inTime, outTime, shiftStartTime, shiftEndTime);
   };
+
+  useEffect(() => {
+    const client = supabase;
+    if (!monthlyRecordsLoaded || !client) return;
+
+    let isActive = true;
+    const loadBiometricAttendance = async () => {
+      try {
+        const [year, month] = selectedMonth.split('-').map(Number);
+        const start = new Date(year, month - 1, 1).toISOString();
+        const end = new Date(year, month, 1).toISOString();
+        const pageSize = 1000;
+        const logs: Array<{ device_user_id: string; record_time: string }> = [];
+
+        for (let offset = 0; ; offset += pageSize) {
+          const { data, error } = await client
+            .from('biometric_logs')
+            .select('device_user_id,record_time,id')
+            .gte('record_time', start)
+            .lt('record_time', end)
+            .order('record_time', { ascending: true })
+            .order('id', { ascending: true })
+            .range(offset, offset + pageSize - 1);
+
+          if (error) {
+            console.error(`Error loading biometric attendance for ${selectedMonth}:`, error.message);
+            return;
+          }
+
+          logs.push(...(data ?? []));
+          if ((data?.length ?? 0) < pageSize) break;
+        }
+
+        if (!isActive || logs.length === 0) return;
+
+        const punchGroups = new Map<string, {
+          machineId: string;
+          date: string;
+          firstPunch: Date;
+          lastPunch: Date;
+        }>();
+
+        for (const log of logs) {
+          const machineId = String(log.device_user_id ?? '').trim();
+          const timestamp = new Date(log.record_time);
+          if (!machineId || Number.isNaN(timestamp.getTime())) continue;
+
+          const date = [
+            timestamp.getFullYear(),
+            String(timestamp.getMonth() + 1).padStart(2, '0'),
+            String(timestamp.getDate()).padStart(2, '0')
+          ].join('-');
+          if (date.slice(0, 7) !== selectedMonth) continue;
+
+          const key = `${machineId}:${date}`;
+          const existingGroup = punchGroups.get(key);
+          if (existingGroup) {
+            existingGroup.lastPunch = timestamp;
+          } else {
+            punchGroups.set(key, { machineId, date, firstPunch: timestamp, lastPunch: timestamp });
+          }
+        }
+
+        const attendanceByEmployee: { [machineId: string]: { [date: string]: DailyPunch } } = {};
+        for (const group of punchGroups.values()) {
+          const formatTime = (timestamp: Date) =>
+            `${String(timestamp.getHours()).padStart(2, '0')}:${String(timestamp.getMinutes()).padStart(2, '0')}`;
+          const inTime = formatTime(group.firstPunch);
+          const lastPunchTime = formatTime(group.lastPunch);
+          const outTime = lastPunchTime === inTime ? '--:--' : lastPunchTime;
+          const totalHours = calculateWorkedHoursForShift(inTime, outTime, shiftStartTime, shiftEndTime);
+          const lateMinutes = calculateLateMinutesForShift(inTime, shiftStartTime, gracePeriodMinutes);
+
+          attendanceByEmployee[group.machineId] ??= {};
+          attendanceByEmployee[group.machineId][group.date] = {
+            inTime,
+            outTime,
+            status: outTime !== '--:--' ? 'P' : 'A',
+            overtimeHours: totalHours > STANDARD_WORK_HOURS
+              ? Number((totalHours - STANDARD_WORK_HOURS).toFixed(1))
+              : 0,
+            totalHours,
+            shift: 'Morning',
+            lateMinutes,
+            note: lateMinutes > 0 ? `Late ${lateMinutes}m` : ''
+          };
+        }
+
+        setMonthlyRecords((currentRecords) => {
+          const currentMonth = currentRecords[selectedMonth] ?? { attendance: {}, paidStatus: {} };
+          const attendance = { ...currentMonth.attendance };
+
+          for (const [machineId, records] of Object.entries(attendanceByEmployee)) {
+            const employeeRecords = { ...(attendance[machineId] ?? {}) };
+            for (const [date, record] of Object.entries(records)) {
+              if (!employeeRecords[date]) employeeRecords[date] = record;
+            }
+            attendance[machineId] = employeeRecords;
+          }
+
+          return {
+            ...currentRecords,
+            [selectedMonth]: { ...currentMonth, attendance }
+          };
+        });
+      } catch (error) {
+        console.error(`Unable to load biometric attendance for ${selectedMonth}:`, error);
+      }
+    };
+
+    void loadBiometricAttendance();
+    return () => {
+      isActive = false;
+    };
+  }, [monthlyRecordsLoaded, selectedMonth, shiftStartTime, shiftEndTime, gracePeriodMinutes]);
 
   const getGraceCreditHours = (inTime: string) => {
     if (!inTime || inTime === '--:--') return 0;
@@ -742,7 +936,11 @@ export default function SalarySystem() {
   const getFilteredEmployees = () => {
     if (!searchTerm.trim()) return employees;
     const term = searchTerm.toLowerCase();
-    return employees.filter(e => e.machineId.toLowerCase().includes(term) || e.name.toLowerCase().includes(term));
+    return employees.filter(e =>
+      e.machineId.toLowerCase().includes(term) ||
+      e.name.toLowerCase().includes(term) ||
+      e.dept.toLowerCase().includes(term)
+    );
   };
 
   const printSelectedEmployees = () => setPrintingSelectedEmployees(true);
@@ -755,11 +953,13 @@ export default function SalarySystem() {
     const leaveDays = attendance.filter(record => record.status === 'L').length;
     const holidayDays = attendance.filter(record => record.status === 'H').length;
     const totalOT = attendance.reduce((sum, record) => {
-      const hoursWorked = calculateWorkedHours(record.inTime, record.outTime);
+      const hoursWorked = calculatePayrollWorkedHoursForShift(record.inTime, record.outTime, shiftStartTime, shiftEndTime);
       return sum + Math.max(0, hoursWorked - STANDARD_WORK_HOURS);
     }, 0);
     const workedHours = attendance.reduce((sum, record) =>
-      sum + (record.status === 'P' ? calculateWorkedHours(record.inTime, record.outTime) : 0), 0);
+      sum + (record.status === 'P'
+        ? calculatePayrollWorkedHoursForShift(record.inTime, record.outTime, shiftStartTime, shiftEndTime)
+        : 0), 0);
 
     const lateMinutesByRecord = attendance.map(record => calculateLateMinutes(record.inTime));
     const totalLateCount = lateMinutesByRecord.filter(minutes => minutes > 0).length;
@@ -771,15 +971,19 @@ export default function SalarySystem() {
     const basic = parseFloat(emp.salary) || 0;
     const shortHours = attendance.reduce((sum, record) => {
       if (record.status !== 'P') return sum;
-      const hoursWorked = calculateWorkedHours(record.inTime, record.outTime);
+      const hoursWorked = calculatePayrollWorkedHoursForShift(record.inTime, record.outTime, shiftStartTime, shiftEndTime);
       return sum + Math.max(0, STANDARD_WORK_HOURS - hoursWorked - getGraceCreditHours(record.inTime));
     }, 0);
-    const deductionHours = Math.min(
-      workingDays * STANDARD_WORK_HOURS,
-      absentDays * STANDARD_WORK_HOURS + shortHours
-    );
     const hourlyRate = basic / (workingDays * STANDARD_WORK_HOURS);
-    const deduction = hourlyRate * deductionHours;
+    const absentDeductionHours = absentDays * STANDARD_WORK_HOURS;
+    const timeDeductionHours = Math.min(
+      shortHours,
+      Math.max(0, workingDays * STANDARD_WORK_HOURS - absentDeductionHours)
+    );
+    const deductionHours = absentDeductionHours + timeDeductionHours;
+    const absentDeduction = hourlyRate * absentDeductionHours;
+    const timeDeduction = hourlyRate * timeDeductionHours;
+    const deduction = absentDeduction + timeDeduction;
     const overtimePay = totalOT * 200;
     const netSalary = Math.max(0, basic - deduction + overtimePay);
 
@@ -796,12 +1000,16 @@ export default function SalarySystem() {
       totalAbsentDays: absentDays,
       workedHours,
       shortHours,
+      absentDeductionHours,
+      timeDeductionHours,
       deductionHours,
       hourlyRate,
       totalLateCount,
       totalLateMinutes,
       overtimeHours: totalOT,
       overtimePay,
+      absentDeduction,
+      timeDeduction,
       deduction,
       netSalary,
       isPaid: monthData.paidStatus?.[emp.machineId] || false
@@ -832,9 +1040,11 @@ export default function SalarySystem() {
   );
   const payrollTotals = visiblePayrollSummary.reduce((totals, item) => ({
     basicSalary: totals.basicSalary + item.basicSalary,
+    absentDeduction: totals.absentDeduction + item.absentDeduction,
+    timeDeduction: totals.timeDeduction + item.timeDeduction,
     deduction: totals.deduction + item.deduction,
     netSalary: totals.netSalary + item.netSalary
-  }), { basicSalary: 0, deduction: 0, netSalary: 0 });
+  }), { basicSalary: 0, absentDeduction: 0, timeDeduction: 0, deduction: 0, netSalary: 0 });
   const attendanceEmployees = getFilteredEmployees().filter(employee => employee.status === 'Active');
   const attendancePageCount = Math.max(1, Math.ceil(attendanceEmployees.length / EMPLOYEES_PER_PAGE));
   const currentAttendancePage = Math.min(attendancePage, attendancePageCount);
@@ -857,13 +1067,15 @@ export default function SalarySystem() {
       `Rs. ${item.basicSalary.toLocaleString()}`,
       `${item.totalPresentDays}P / ${item.totalLeaves}L / ${item.totalHolidays}H`,
       `${item.totalLateCount} Days (${item.totalLateMinutes} Mins)`,
+      `Rs. ${Math.round(item.absentDeduction).toLocaleString()}`,
+      `Rs. ${Math.round(item.timeDeduction).toLocaleString()}`,
       `Rs. ${Math.round(item.deduction).toLocaleString()}`,
       `Rs. ${Math.round(item.netSalary).toLocaleString()}`,
       item.isPaid ? 'PAID' : 'UNPAID'
     ]);
 
     autoTable(doc, {
-      head: [['Code', 'Name', 'Basic', 'P / L / H', 'Late Days & Mins', 'Deduction', 'Net Salary', 'Status']],
+      head: [['Code', 'Name', 'Basic', 'P / L / H', 'Late Days & Mins', 'Absent Deduction', 'Time Deduction', 'Total Deduction', 'Net Salary', 'Status']],
       body: tableRows,
       startY: 25,
       theme: 'grid',
@@ -873,7 +1085,11 @@ export default function SalarySystem() {
     doc.save(`Payroll_${selectedMonth}.pdf`);
   };
 
-  const filteredEmployees = getFilteredEmployees();
+  const departmentOptions = Array.from(new Set(employees.map(employee => employee.dept.trim()).filter(Boolean)))
+    .sort((left, right) => left.localeCompare(right));
+  const filteredEmployees = getFilteredEmployees().filter(employee =>
+    selectedDepartment === 'all' || employee.dept.trim() === selectedDepartment
+  );
   const employeePageCount = Math.max(1, Math.ceil(filteredEmployees.length / EMPLOYEES_PER_PAGE));
   const currentEmployeePage = Math.min(employeePage, employeePageCount);
   const employeePageStart = (currentEmployeePage - 1) * EMPLOYEES_PER_PAGE;
@@ -925,7 +1141,7 @@ export default function SalarySystem() {
               setAttendancePage(1);
               setPayrollPage(1);
             }}
-            placeholder="Search employee by name or machine code..."
+            placeholder="Search employee by name, machine code, or department..."
             className="w-full bg-transparent text-xs text-white placeholder-slate-500 focus:outline-none"
           />
           {searchTerm && (
@@ -1072,7 +1288,24 @@ export default function SalarySystem() {
                           <th className="p-2.5">Machine Code</th>
                           <th className="p-2.5">Name</th>
                           <th className="p-2.5">Designation</th>
-                          <th className="p-2.5">Dept</th>
+                          <th className="p-2.5">
+                            <label htmlFor="employee-department-filter" className="mb-1 block">Dept</label>
+                            <select
+                              id="employee-department-filter"
+                              aria-label="Filter employees by department"
+                              value={selectedDepartment}
+                              onChange={event => {
+                                setSelectedDepartment(event.target.value);
+                                setEmployeePage(1);
+                              }}
+                              className="min-w-28 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-white focus:border-indigo-500 focus:outline-none"
+                            >
+                              <option value="all">All departments</option>
+                              {departmentOptions.map(department => (
+                                <option key={department} value={department}>{department}</option>
+                              ))}
+                            </select>
+                          </th>
                           <th className="p-2.5">Mobile</th>
                           <th className="p-2.5">Type</th>
                           <th className="p-2.5">Salary</th>
@@ -1325,7 +1558,9 @@ export default function SalarySystem() {
                         <th className="p-2.5">Basic</th>
                         <th className="p-2.5">P / L / H</th>
                         <th className="p-2.5">Late Days & Mins</th>
-                        <th className="p-2.5">Deduction</th>
+                        <th className="p-2.5">Absent Deduction</th>
+                        <th className="p-2.5">Time Deduction</th>
+                        <th className="p-2.5">Total Deduction</th>
                         <th className="p-2.5">Net Salary</th>
                         <th className="p-2.5 text-center">Status</th>
                       </tr>
@@ -1346,6 +1581,8 @@ export default function SalarySystem() {
                           <td className="p-2.5">Rs. {item.basicSalary.toLocaleString()}</td>
                           <td className="p-2.5">{item.totalPresentDays}P / {item.totalLeaves}L / {item.totalHolidays}H</td>
                           <td className="p-2.5 font-medium text-amber-400">{item.totalLateCount} Days ({item.totalLateMinutes} Mins)</td>
+                          <td className="p-2.5 text-rose-400 font-medium">Rs. {Math.round(item.absentDeduction).toLocaleString()}</td>
+                          <td className="p-2.5 text-rose-400 font-medium">Rs. {Math.round(item.timeDeduction).toLocaleString()}</td>
                           <td className="p-2.5 text-rose-400 font-medium">Rs. {Math.round(item.deduction).toLocaleString()}</td>
                           <td className="p-2.5 text-emerald-400 font-bold">Rs. {Math.round(item.netSalary).toLocaleString()}</td>
                           <td className="p-2.5 text-center">
@@ -1370,6 +1607,8 @@ export default function SalarySystem() {
                         <td className="p-2.5">Rs. {Math.round(payrollTotals.basicSalary).toLocaleString()}</td>
                         <td className="p-2.5"></td>
                         <td className="p-2.5"></td>
+                        <td className="p-2.5 text-rose-400">Rs. {Math.round(payrollTotals.absentDeduction).toLocaleString()}</td>
+                        <td className="p-2.5 text-rose-400">Rs. {Math.round(payrollTotals.timeDeduction).toLocaleString()}</td>
                         <td className="p-2.5 text-rose-400">Rs. {Math.round(payrollTotals.deduction).toLocaleString()}</td>
                         <td className="p-2.5 text-emerald-400">Rs. {Math.round(payrollTotals.netSalary).toLocaleString()}</td>
                         <td className="p-2.5"></td>
@@ -1576,8 +1815,9 @@ export default function SalarySystem() {
                   <tr><th className="p-2.5 font-medium text-slate-400">Attendance (P / L / H / A)</th><td className="p-2.5 text-right">{selectedPayrollCalculation.totalPresentDays} / {selectedPayrollCalculation.totalLeaves} / {selectedPayrollCalculation.totalHolidays} / {selectedPayrollCalculation.totalAbsentDays}</td></tr>
                   <tr><th className="p-2.5 font-medium text-slate-400">Hours worked</th><td className="p-2.5 text-right">{selectedPayrollCalculation.workedHours.toFixed(2)} h</td></tr>
                   <tr><th className="p-2.5 font-medium text-slate-400">Hourly rate</th><td className="p-2.5 text-right">Rs. {selectedPayrollCalculation.hourlyRate.toFixed(2)} / h</td></tr>
-                  <tr><th className="p-2.5 font-medium text-slate-400">Deduction hours</th><td className="p-2.5 text-right">{selectedPayrollCalculation.deductionHours.toFixed(2)} h (including {selectedPayrollCalculation.shortHours.toFixed(2)} short hours)</td></tr>
-                  <tr><th className="p-2.5 font-medium text-slate-400">Deduction calculation</th><td className="p-2.5 text-right">{selectedPayrollCalculation.deductionHours.toFixed(2)} h × Rs. {selectedPayrollCalculation.hourlyRate.toFixed(2)} = Rs. {Math.round(selectedPayrollCalculation.deduction).toLocaleString()}</td></tr>
+                  <tr><th className="p-2.5 font-medium text-slate-400">Absent-day deduction</th><td className="p-2.5 text-right">{selectedPayrollCalculation.totalAbsentDays} absent days / {selectedPayrollCalculation.absentDeductionHours.toFixed(2)} h × Rs. {selectedPayrollCalculation.hourlyRate.toFixed(2)} = Rs. {Math.round(selectedPayrollCalculation.absentDeduction).toLocaleString()}</td></tr>
+                  <tr><th className="p-2.5 font-medium text-slate-400">Time deduction</th><td className="p-2.5 text-right">{selectedPayrollCalculation.shortHours.toFixed(2)} short h; {selectedPayrollCalculation.timeDeductionHours.toFixed(2)} h × Rs. {selectedPayrollCalculation.hourlyRate.toFixed(2)} = Rs. {Math.round(selectedPayrollCalculation.timeDeduction).toLocaleString()}</td></tr>
+                  <tr><th className="p-2.5 font-medium text-slate-400">Total deduction</th><td className="p-2.5 text-right">{selectedPayrollCalculation.deductionHours.toFixed(2)} h = Rs. {Math.round(selectedPayrollCalculation.deduction).toLocaleString()}</td></tr>
                   <tr><th className="p-2.5 font-medium text-slate-400">Overtime</th><td className="p-2.5 text-right">{selectedPayrollCalculation.overtimeHours.toFixed(2)} h = Rs. {Math.round(selectedPayrollCalculation.overtimePay).toLocaleString()}</td></tr>
                   <tr><th className="p-2.5 font-semibold text-white">Net salary</th><td className="p-2.5 text-right font-bold text-emerald-400">Rs. {Math.round(selectedPayrollCalculation.netSalary).toLocaleString()}</td></tr>
                   <tr><th className="p-2.5 font-medium text-slate-400">Payment status</th><td className="p-2.5 text-right">{selectedPayrollCalculation.isPaid ? 'PAID' : 'UNPAID'}</td></tr>
